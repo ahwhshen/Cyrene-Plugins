@@ -3,11 +3,6 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.MinecraftChannelAdapter = void 0;
 /** 原版聊天单条长度上限（超长会被服务器拒绝）。 */
 const GAME_CHAT_LINE_LIMIT = 256;
-/**
- * 多行回复逐条发送的间隔。原版服务端每发一条聊天给 chatSpamTickCount 加 20、每 tick 减 1，
- * 累计超过 200 就以 disconnect.spam 踢人，也就是持续超过 1 条/秒必被踢；350ms 实测发到第 16 条掉线。
- */
-const LINE_SEND_INTERVAL_MS = 1200;
 /** 单次回复最多发出多少行（含省略提示），超出即截断，避免把聊天栏刷屏。 */
 const MAX_SEND_LINES = 10;
 /** 折行时优先断开的位置（中英文句读）。 */
@@ -176,18 +171,19 @@ class MinecraftChannelAdapter {
         const capped = lines.length > MAX_SEND_LINES ? lines.slice(0, MAX_SEND_LINES - 1) : lines;
         if (lines.length > capped.length)
             capped.push(`…（回复过长，余下 ${lines.length - capped.length} 行省略）`);
+        let i = 0;
         try {
-            for (let i = 0; i < capped.length; i++) {
-                if (i > 0)
-                    await new Promise((r) => setTimeout(r, LINE_SEND_INTERVAL_MS));
+            for (; i < capped.length; i++) {
                 // 中途掉线时如实报失败：否则宿主会把只发出去一半的回复记成 delivered。
-                if (this.bridge.status().state !== "connected" || this.bridge.connectionNumber !== connectionNumber)
-                    return { ok: false, error: `机器人已断开，剩余 ${capped.length - i} 行未发出` };
+                if (this.bridge.connectionNumber !== connectionNumber)
+                    throw new Error("连接已更换");
                 await this.bridge.sendChatLine(capped[i]);
             }
             return { ok: true };
         }
         catch (err) {
+            if (this.bridge.status().state !== "connected" || this.bridge.connectionNumber !== connectionNumber)
+                return { ok: false, error: `机器人已断开，剩余 ${capped.length - i} 行未发出` };
             return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
     }

@@ -92,7 +92,7 @@ function createGoalTools(bridge, signal) {
             const message = String(args.message ?? "").trim();
             if (!message)
                 throw new Error("消息不能为空");
-            bridge.say(message);
+            await bridge.sendChatLine(message);
             return `已说：${message}`;
         }),
         action("goal_collect", "收集方块", "自动寻路、选工具、挖掘并拾取指定方块。", object({ block: { type: "string" }, count: { type: "number" } }, ["block"]), "external_side_effect", async (args) => {

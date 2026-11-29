@@ -51,6 +51,9 @@ const MAX_RESTARTS = 3;
 const CONNECT_TIMEOUT_MS = 30_000;
 /** inventory/players 这类快速查询的超时。 */
 const QUERY_TIMEOUT_MS = 10_000;
+// 所有公开发言共用队列和最小间隔，避免多个调用叠加刷屏。
+const CHAT_INTERVAL_MS = 1200;
+const MAX_QUEUED_CHAT_LINES = 10;
 /** collect 长任务的等待上限。 */
 const COLLECT_TIMEOUT_MS = 10 * 60_000;
 /** 生活技能（送物/睡觉/合成）的等待上限。 */
@@ -78,6 +81,9 @@ class BotBridge {
     connectedAt = 0;
     restartCount = 0;
     chatReceipts = false;
+    chatQueue = [];
+    activeChat = null;
+    chatTimer = null;
     connectionNumber = 0;
     userStopped = true;
     lastError;
@@ -599,6 +605,12 @@ class BotBridge {
     }
     /** 子进程死亡后让所有挂着的查询和收集立刻失败，不悬挂。 */
     failPendingWaiters(reason) {
+        clearTimeout(this.chatTimer);
+        this.chatTimer = null;
+        this.activeChat?.reject(new Error(reason));
+        this.activeChat = null;
+        for (const item of this.chatQueue.splice(0))
+            item.reject(new Error(reason));
         for (const [reqId, waiter] of this.pendingResps) {
             clearTimeout(waiter.timer);
             waiter.reject(new Error(reason));
@@ -670,21 +682,45 @@ class BotBridge {
         await exited;
         return this.status();
     }
-    /** 让机器人在游戏内发言；不等待服务器确认，结果经 say_result 事件回流日志。 */
+    /** 无需等待回执的播报也走相同队列，投递错误写入日志。 */
     say(message) {
-        if (this.state !== "connected") {
-            throw new Error(`当前状态为 ${this.state}，无法发言`);
-        }
-        if (!this.send({ type: "say", message })) {
-            throw new Error("机器人子进程已不可写");
-        }
+        void this.enqueueChat(message).catch(err => this.log(`发言失败: ${err.message}`));
+    }
+    async sendChatLine(message) {
+        return this.enqueueChat(message);
+    }
+    enqueueChat(message) {
+        this.assertConnected();
+        if (this.chatQueue.length >= MAX_QUEUED_CHAT_LINES)
+            throw new Error("聊天发送队列已满");
+        return new Promise((resolve, reject) => {
+            this.chatQueue.push({ message, resolve, reject });
+            this.drainChat();
+        });
+    }
+    drainChat() {
+        if (this.chatTimer || this.activeChat || this.chatQueue.length === 0)
+            return;
+        const item = this.chatQueue.shift();
+        this.activeChat = item;
+        this.chatTimer = setTimeout(() => {
+            this.chatTimer = null;
+            this.drainChat();
+        }, CHAT_INTERVAL_MS);
+        this.chatTimer.unref?.();
+        this.deliverChat(item.message).then(item.resolve, item.reject).finally(() => {
+            if (this.activeChat === item) {
+                this.activeChat = null;
+                this.drainChat();
+            }
+        });
     }
     /** 新运行时按 reqId 确认已交给游戏客户端。旧版仍兼容原发言协议。 */
-    async sendChatLine(message) {
+    async deliverChat(message) {
         if (this.chatReceipts)
             await this.request({ type: "say", message });
-        else
-            this.say(message);
+        else if (!this.send({ type: "say", message }))
+            throw new Error("机器人子进程已不可写");
     }
     /** 走到指定玩家身边或坐标。 */
     moveTo(target) {

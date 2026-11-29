@@ -174,7 +174,7 @@
       <label>登录命令</label>
       <input id="loginCommand" placeholder="/serverpass {password}" autocomplete="off" spellcheck="false">
     </div>
-    <p class="hint">服务器装了 ServerPassword / AuthMe 这类登录插件时才填。密码只在这次连接内存里使用：不写进配置存储、不进日志、不会出现在给模型的聊天上下文里，重开窗口需要再填一次。登录命令里的 <code>{password}</code> 会替换成密码，AuthMe 一般填 <code>/login {password}</code>。</p>
+    <p class="hint">服务器装了 ServerPassword / AuthMe 这类登录插件时才填。密码只在这次连接内存里使用：不写进配置存储、不进日志、不会出现在给模型的聊天上下文里。点击连接后输入框会清空，再次手动连接时请重新输入。登录命令里的 <code>{password}</code> 会替换成密码，AuthMe 一般填 <code>/login {password}</code>。</p>
     <div class="actions">
       <button class="btn-primary" id="btnConnect">连接</button>
       <button class="btn-ghost" id="btnDisconnect" disabled>断开</button>
@@ -275,27 +275,32 @@
   }
 
   async function connect() {
+    if (els.btnConnect.disabled) return;
     const host = els.host.value.trim();
     const port = parseInt(els.port.value.trim(), 10);
     const username = els.username.value.trim();
     if (!host) { showMessage("err", "请填写服务器地址"); return; }
-    els.btnConnect.disabled = true;
-    els.btnConnect.textContent = "连接中…";
+    const password = els.password.value;
+    els.password.value = "";
+    setUi("connecting", true);
     els.msg.style.display = "none";
+    let state = "disconnected";
     try {
       await invoke("connect", {
         host,
         port: Number.isFinite(port) ? port : 25565,
         username: username || "Cyrene",
         version: els.version.value.trim(),
-        password: els.password.value,
+        password,
         loginCommand: els.loginCommand.value.trim(),
       });
+      state = "connected";
       showMessage("ok", "连接成功，已在游戏里上线");
     } catch (err) {
-      showMessage("err", String(err && err.message ? err.message : err));
+      const message = String(err && err.message ? err.message : err);
+      showMessage("err", password ? message.split(password).join("***") : message);
     } finally {
-      els.btnConnect.textContent = "连接";
+      setUi(state, false);
       refresh();
     }
   }
@@ -348,6 +353,9 @@
     els.btnConnect.addEventListener("click", connect);
     els.btnDisconnect.addEventListener("click", disconnect);
     els.btnStop.addEventListener("click", stopActions);
+    for (const field of [els.host, els.port]) {
+      field.addEventListener("input", () => { els.password.value = ""; });
+    }
     els.host.addEventListener("keydown", (e) => { if (e.key === "Enter") connect(); });
     els.port.addEventListener("keydown", (e) => { if (e.key === "Enter") connect(); });
     els.username.addEventListener("keydown", (e) => { if (e.key === "Enter") connect(); });

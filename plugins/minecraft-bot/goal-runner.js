@@ -314,7 +314,7 @@ class GoalRunner {
                     const text = command.slice(name.length + 2).trim();
                     if (!text)
                         return "缺少要说的内容";
-                    this.bridge.say(text);
+                    await this.bridge.sendChatLine(text);
                     return `已在游戏里说：「${text}」`;
                 }
                 case "stop":
