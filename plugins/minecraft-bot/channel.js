@@ -69,28 +69,35 @@ function toGamePlainText(text) {
  * 避免旧实现那样把一句话从中间劈成两半。
  */
 function wrapForGameChat(text, limit = GAME_CHAT_LINE_LIMIT) {
+    if (!Number.isInteger(limit) || limit < 1)
+        throw new RangeError("聊天行长度必须为正整数");
     const out = [];
     for (const raw of toGamePlainText(text).split("\n")) {
         let line = raw.trim();
-        if (!line)
-            continue;
-        while (line.length > limit) {
-            const window = line.slice(0, limit);
+        while (line) {
+            // 游戏把行首斜杠当命令；每次折行都为可见前缀留位，保留原文里的斜杠。
+            const prefix = line.startsWith("/") ? (limit === 2 ? "·" : "· ") : "";
+            const width = limit - prefix.length;
+            if (width < 1)
+                throw new RangeError("保留行首斜杠至少需要两个字符的位置");
+            if (line.length <= width) {
+                out.push(prefix + line);
+                break;
+            }
+            const window = line.slice(0, width);
             let cut = 0;
             for (const m of window.matchAll(BREAK_AFTER)) {
                 const end = m.index + m[0].length;
                 if (end > cut)
                     cut = end;
             }
-            if (cut < Math.floor(limit / 4))
-                cut = limit; // 没有合适断点，只能硬切
-            out.push(line.slice(0, cut).trim());
-            line = line.slice(cut).trim();
+            if (cut < Math.max(1, Math.floor(width / 4)))
+                cut = width; // 没有合适断点，只能硬切
+            out.push(prefix + line.slice(0, cut).trimEnd());
+            line = line.slice(cut).trimStart();
         }
-        if (line)
-            out.push(line);
     }
-    return out.map((l) => l.slice(0, limit)).filter((l) => l.length > 0);
+    return out;
 }
 const CAPABILITY = {
     text: true,

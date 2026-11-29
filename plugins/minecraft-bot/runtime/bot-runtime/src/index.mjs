@@ -82,7 +82,7 @@ function renderLoginCommand() {
     return null;
   const tpl = String(loginSpec.loginCommand || DEFAULT_LOGIN_COMMAND).trim();
   return tpl.includes("{password}")
-    ? tpl.replace(/\{password\}/g, loginSpec.password)
+    ? tpl.replace(/\{password\}/g, () => loginSpec.password)
     : `${tpl} ${loginSpec.password}`;
 }
 
@@ -269,7 +269,8 @@ async function connect({ host, port, username, version, password, loginCommand }
   // 要发第二个带位置的包之前，先补一个 tick_end 把计数清零。
   const positionedPackets = new Set(["position", "position_look", "teleport_confirm", "accept_teleportation"]);
   bot.once("connect", () => {
-    if (!bot.supportFeature("sendsClientTickEndPacket")) return; // 旧协议不发 tick_end，不介入
+    // 自动协商时 connect 可能早于 registry 初始化，此时沿用客户端的默认协议行为。
+    if (!bot?.supportFeature?.("sendsClientTickEndPacket")) return;
     const write = bot._client.write.bind(bot._client);
     let sentThisTick = false;
     bot._client.write = (name, data) => {
