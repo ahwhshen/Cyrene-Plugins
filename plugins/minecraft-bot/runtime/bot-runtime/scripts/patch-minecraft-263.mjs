@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,7 +14,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const runtimeDir = path.resolve(scriptDir, "..");
-const nodeModules = path.join(runtimeDir, "node_modules");
 
 const MINEFLAYER_MASTER = "7b4bb8d2b56be9cdb832474af873acd37e609746"; // 2026-10-10，含已合并的 #4137 tick_end
 const MINEFLAYER_TARBALL_SHA256 = "f97a12357a800278d0f04b2cd7f8cf01e48cdae1849bd913cd0495efe37351db";
@@ -217,8 +216,8 @@ async function applyPatch(patchText, root, tolerate = []) {
   return { applied, skipped, failed };
 }
 
-async function installPinnedMineflayer() {
-  const tmp = await mkdtemp(path.join(runtimeDir, ".mf263-"));
+async function installPinnedMineflayer(nodeModules) {
+  const tmp = await mkdtemp(path.join(path.dirname(nodeModules), ".mf263-"));
   try {
     await writeFile(path.join(tmp, "mineflayer.tgz"), await fetchVerified(
       `https://codeload.github.com/PrismarineJS/mineflayer/tar.gz/${MINEFLAYER_MASTER}`,
@@ -236,7 +235,7 @@ async function installPinnedMineflayer() {
   }
 }
 
-async function replaceOnce(relFile, before, after) {
+async function replaceOnce(nodeModules, relFile, before, after) {
   const file = path.join(nodeModules, relFile);
   const source = await readFile(file, "utf8");
   if (source.includes(after)) return; // 已打过，允许重复执行
@@ -244,30 +243,50 @@ async function replaceOnce(relFile, before, after) {
   await writeFile(file, source.replace(before, after));
 }
 
-async function main() {
-  if (!(await stat(nodeModules)).isDirectory()) throw new Error("缺少 node_modules；请先在 bot-runtime 执行 npm install");
+export async function patchRuntimeModules(root, apply) {
+  const installed = path.join(root, "node_modules");
+  if (!(await stat(installed)).isDirectory()) throw new Error("缺少 node_modules；请先在 bot-runtime 执行 npm install");
+  const scratch = await mkdtemp(path.join(root, ".263-stage-"));
+  const candidate = path.join(scratch, "node_modules");
+  const backup = path.join(scratch, "previous-node_modules");
+  let keepBackup = false;
+  try {
+    await cp(installed, candidate, { recursive: true, verbatimSymlinks: true });
+    await apply(candidate);
+    await rename(installed, backup);
+    try {
+      await rename(candidate, installed);
+    } catch (error) {
+      try {
+        await rename(backup, installed);
+      } catch (restoreError) {
+        // 即使文件被其他进程占用，也保留可恢复的原始依赖。
+        keepBackup = true;
+        throw new AggregateError([error, restoreError], `发布失败，原始依赖保留在 ${backup}`);
+      }
+      throw error;
+    }
+  } finally {
+    if (!keepBackup) await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+async function applyRuntimePatches(nodeModules) {
   if (MINEFLAYER_TARBALL_SHA256.length !== 64) throw new Error("MINEFLAYER_TARBALL_SHA256 未填写，拒绝使用未校验的 tarball");
 
   console.log(`· mineflayer → master ${MINEFLAYER_MASTER.slice(0, 8)}`);
-  await installPinnedMineflayer();
+  await installPinnedMineflayer(nodeModules);
 
-  const patchDir = await mkdtemp(path.join(runtimeDir, ".263-patches-"));
-  try {
-    for (const p of PR_PATCHES) {
-      const name = `${p.repo.replace("/", "-")}-${p.pr}.diff`;
-      const file = path.join(patchDir, name);
-      await writeFile(file, await fetchVerified(`https://github.com/${p.repo}/pull/${p.pr}.diff`, p.sha256));
-      const pkg = p.repo.split("/")[1];
-      const { applied, skipped, failed } = await applyPatch(await readFile(file, "utf8"), path.join(nodeModules, p.dest ?? pkg), p.tolerate);
-      console.log(`· ${p.repo}#${p.pr} → ${pkg}: 套上 ${applied.length} 个文件` + (skipped.length ? `，跳过 ${skipped.length}` : ""));
-      if (failed.length) throw new Error(`${p.repo}#${p.pr} 有非预期失败：\n  ${failed.join("\n  ")}`);
-    }
-  } finally {
-    await rm(patchDir, { recursive: true, force: true });
+  for (const p of PR_PATCHES) {
+    const patch = await fetchVerified(`https://github.com/${p.repo}/pull/${p.pr}.diff`, p.sha256);
+    const pkg = p.repo.split("/")[1];
+    const { applied, skipped, failed } = await applyPatch(patch.toString("utf8"), path.join(nodeModules, p.dest ?? pkg), p.tolerate);
+    console.log(`· ${p.repo}#${p.pr} → ${pkg}: 套上 ${applied.length} 个文件` + (skipped.length ? `，跳过 ${skipped.length}` : ""));
+    if (failed.length) throw new Error(`${p.repo}#${p.pr} 有非预期失败：\n  ${failed.join("\n  ")}`);
   }
 
   for (const edit of MANUAL_EDITS) {
-    await replaceOnce(edit.file, edit.before, edit.after);
+    await replaceOnce(nodeModules, edit.file, edit.before, edit.after);
     console.log(`· 手工补 ${edit.file} —— ${edit.why}`);
   }
 
@@ -275,7 +294,7 @@ async function main() {
   if (gen.status !== 0) throw new Error(`minecraft-data 索引重生成失败：${gen.out}`);
   console.log("· 已重生成 data.js 索引（不跑这步 minecraft-data('26.3') 返回 null）");
 
-  const req = createRequire(path.join(runtimeDir, "src", "index.mjs"));
+  const req = createRequire(path.join(path.dirname(nodeModules), "runtime-check.cjs"));
   const check = {
     "26.3 protocol": req("minecraft-data")("26.3")?.version?.version,
     nmp支持: req("minecraft-protocol/src/version.js").supportedVersions.includes("26.3"),
@@ -287,7 +306,7 @@ async function main() {
   if (check["26.3 protocol"] !== 777 || !check.nmp支持 || !check.mineflayer支持 || !check.tick_end补丁在位) {
     throw new Error("自检未通过，26.3 支持没有真正装上");
   }
-  console.log("26.3 运行时补丁完成");
+
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
@@ -296,6 +315,12 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     if (!res.ok) throw new Error(`下载失败 ${res.status}`);
     console.log(`MINEFLAYER_TARBALL_SHA256 = "${sha256(Buffer.from(await res.arrayBuffer()))}"   // master ${MINEFLAYER_MASTER}`);
   } else {
-    main().catch((e) => { console.error(String(e.message ?? e)); process.exit(1); });
+    try {
+      await patchRuntimeModules(runtimeDir, applyRuntimePatches);
+      console.log("26.3 运行时补丁完成");
+    } catch (error) {
+      console.error(String(error.message ?? error));
+      process.exitCode = 1;
+    }
   }
 }

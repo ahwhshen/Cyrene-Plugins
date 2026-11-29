@@ -14,6 +14,6 @@
   "scripts": {
     "patch:263": "node scripts/patch-minecraft-263.mjs",
     "patch:263:pin": "node scripts/patch-minecraft-263.mjs --pin",
-    "prepare-runtime": "node scripts/prepare-release-runtime.mjs"
+    "prepare-runtime": "node scripts/prepare-release-runtime.mjs --in-place"
   }
 }

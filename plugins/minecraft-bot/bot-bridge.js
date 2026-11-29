@@ -57,10 +57,14 @@ const COLLECT_TIMEOUT_MS = 10 * 60_000;
 const SKILL_TIMEOUT_MS = 5 * 60_000;
 /** 熔炼要逐件烧，上限放最宽。 */
 const SMELT_TIMEOUT_MS = 10 * 60_000;
-/** Windows 下递归杀掉进程树（mineflayer 自身不派生子进程，这里主要是保险）。 */
-function killTree(pid) {
-    return new Promise((resolve) => {
-        (0, node_child_process_1.execFile)("taskkill", ["/PID", String(pid), "/T", "/F"], () => resolve());
+/** Windows 上连同进程树停止，其他平台停止独立的运行时进程。 */
+async function killRuntime(child) {
+    if (process.platform !== "win32") {
+        child.kill("SIGKILL");
+        return;
+    }
+    await new Promise((resolve) => {
+        (0, node_child_process_1.execFile)("taskkill", ["/PID", String(child.pid), "/T", "/F"], () => resolve());
     });
 }
 function sleep(ms) {
@@ -73,6 +77,8 @@ class BotBridge {
     opts = null;
     connectedAt = 0;
     restartCount = 0;
+    chatReceipts = false;
+    connectionNumber = 0;
     userStopped = true;
     lastError;
     position;
@@ -365,29 +371,18 @@ class BotBridge {
                 this.notifyState();
                 break;
             case "connected":
+                this.chatReceipts = msg.chatReceipts === true;
+                this.connectionNumber++;
                 this.state = "connected";
                 this.connectedAt = Date.now();
                 this.inventory = [];
                 this.log(`机器人已登录: ${msg.username}`);
-                this.notifyState();
                 this.settleConnect();
-                break;
-            case "connect_error": {
-                // 连接阶段失败（DNS 解析失败、拒绝连接等）：
-                // 属于配置类错误，重试无意义——记错误、杀子进程、立刻让 connect() 调用方收到失败
-                this.lastError = `连接失败: ${msg.error}`;
-                this.log(this.lastError);
-                this.userStopped = true;
-                const child = this.child;
-                this.child = null;
-                this.state = "disconnected";
                 this.notifyState();
-                if (child && child.exitCode === null && child.pid) {
-                    void killTree(child.pid);
-                }
-                this.failConnect(new Error(this.lastError));
                 break;
-            }
+            case "connect_error":
+                this.stopWithError(`连接失败: ${msg.error}`);
+                break;
             case "spawn":
                 this.position = msg.position;
                 this.health = msg.health;
@@ -416,14 +411,10 @@ class BotBridge {
                 this.log("机器人在游戏中死亡，等待重生");
                 break;
             case "kicked":
-                this.lastError = `被服务器踢出: ${msg.reason}`;
-                this.log(this.lastError);
+                this.stopWithError(`被服务器踢出: ${msg.reason}`);
                 break;
             case "end":
-                if (msg.reason && !this.lastError)
-                    this.lastError = msg.reason;
-                this.inventory = [];
-                this.recentInstinct = [];
+                this.stopWithError(msg.reason || "连接已关闭");
                 break;
             case "path_result":
                 this.currentTask = msg.status === "arrived" ? null : this.currentTask;
@@ -447,7 +438,7 @@ class BotBridge {
                 if (msg.ok)
                     waiter.resolve(msg.data);
                 else
-                    waiter.reject(new Error(msg.error));
+                    waiter.reject(new Error(this.redactSecret(msg.error)));
                 break;
             }
             case "collect_result":
@@ -493,18 +484,25 @@ class BotBridge {
             throw new Error(`当前状态为 ${this.state}，请先断开现有连接`);
         }
         const entry = this.resolveRuntimeEntry(opts.runtimePath);
-        this.opts = opts;
-        this.userStopped = false;
-        this.lastError = undefined;
-        this.recentChat = [];
-        this.child = (0, node_child_process_1.spawn)(process.execPath, [entry], {
+        const child = (0, node_child_process_1.spawn)(process.execPath, [entry], {
             env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
             stdio: ["pipe", "pipe", "pipe"],
             windowsHide: true,
         });
-        const child = this.child;
+        const nextOptions = { ...opts };
+        if (opts !== this.opts)
+            this.restartCount = 0;
+        this.forgetPassword();
+        this.opts = nextOptions;
+        this.userStopped = false;
+        this.lastError = undefined;
+        this.recentChat = [];
+        this.child = child;
+        this.state = "connecting";
         const rl = readline.createInterface({ input: child.stdout });
         rl.on("line", (line) => {
+            if (this.child !== child)
+                return;
             const trimmed = line.trim();
             if (!trimmed)
                 return;
@@ -512,37 +510,40 @@ class BotBridge {
                 this.handleBotMessage(JSON.parse(trimmed));
             }
             catch {
-                this.log(`[bot] ${trimmed.slice(0, 200)}`);
+                this.log(`[bot] ${this.redactSecret(trimmed).slice(0, 200)}`);
             }
         });
-        child.stderr.setEncoding("utf8");
-        child.stderr.on("data", (chunk) => {
-            // mineflayer 的警告走 stderr，逐行透传，单行截断防刷屏
-            for (const line of chunk.split("\n")) {
-                const t = line.trim();
-                if (t)
-                    this.log(`[bot-stderr] ${t.slice(0, 200)}`);
-            }
+        const errors = readline.createInterface({ input: child.stderr });
+        errors.on("line", (line) => {
+            if (this.child === child && line.trim())
+                this.log(`[bot-stderr] ${this.redactSecret(line.trim()).slice(0, 200)}`);
         });
-        child.once("exit", (code) => this.onChildExit(code));
+        const failChild = (err) => {
+            if (this.child === child)
+                this.stopWithError(err.message);
+        };
+        child.once("error", failChild);
+        child.stdin.on("error", failChild);
+        child.once("exit", (code) => {
+            if (this.child === child)
+                this.onChildExit(code);
+        });
         // 等待 connected / 意外退出 / 超时 三者之一
         const settled = new Promise((resolve, reject) => {
             this.connectWaiter = resolve;
             this.connectRejecter = reject;
         });
         this.connectTimer = setTimeout(() => {
-            this.failConnect(new Error(`连接超时（${CONNECT_TIMEOUT_MS / 1000} 秒内未完成登录）`));
+            this.stopWithError(`连接超时（${CONNECT_TIMEOUT_MS / 1000} 秒内未完成登录）`);
         }, CONNECT_TIMEOUT_MS);
-        if (!this.send({ type: "connect", host: opts.host, port: opts.port, username: opts.username, version: opts.version, password: opts.password, loginCommand: opts.loginCommand })) {
-            this.failConnect(new Error("无法向机器人子进程写入指令"));
+        const { host, port, username, version, password, loginCommand } = nextOptions;
+        if (!this.send({ type: "connect", host, port, username, version, password, loginCommand })) {
+            this.stopWithError("无法向机器人子进程写入指令");
+        } else {
+            this.notifyState();
         }
-        try {
-            await settled;
-            return this.status();
-        }
-        finally {
-            this.clearConnectTimer();
-        }
+        await settled;
+        return this.status();
     }
     settleConnect() {
         this.clearConnectTimer();
@@ -570,10 +571,11 @@ class BotBridge {
         const lived = this.state === "connected" && Date.now() - this.connectedAt >= STABLE_CONNECTION_MS;
         this.child = null;
         this.state = "disconnected";
-        this.notifyState();
         this.failPendingWaiters("机器人子进程已退出");
         if (this.userStopped) {
+            this.forgetPassword();
             this.log("机器人子进程已退出（主动断开）");
+            this.notifyState();
             return;
         }
         // 连接存活足够久说明不是连不上的死循环，重启计数清零
@@ -583,13 +585,17 @@ class BotBridge {
             this.failConnect(new Error(this.lastError ?? `机器人进程在连接阶段退出（code=${code}）`));
         }
         if (this.restartCount >= MAX_RESTARTS) {
+            this.userStopped = true;
+            this.forgetPassword();
             this.lastError = this.lastError ?? "连续自动重启达上限，已停止重试";
             this.log(`意外退出且已达自动重启上限（${MAX_RESTARTS} 次），停止重试`);
+            this.notifyState();
             return;
         }
         this.restartCount++;
         this.log(`机器人进程意外退出（code=${code}），${RESTART_DELAY_MS / 1000} 秒后自动重连（第 ${this.restartCount}/${MAX_RESTARTS} 次）`);
         void this.scheduleRestart();
+        this.notifyState();
     }
     /** 子进程死亡后让所有挂着的查询和收集立刻失败，不悬挂。 */
     failPendingWaiters(reason) {
@@ -606,35 +612,62 @@ class BotBridge {
         }
     }
     async scheduleRestart() {
+        const opts = this.opts;
         await sleep(RESTART_DELAY_MS);
-        if (this.userStopped || !this.opts || this.child)
+        if (this.userStopped || !opts || this.opts !== opts || this.child)
             return;
         try {
-            await this.connect(this.opts);
+            await this.connect(opts);
         }
         catch (err) {
-            // 重连失败继续走 onChildExit 的退出路径；若子进程直接没起来，这里收尾状态
-            this.log(`自动重连失败: ${err instanceof Error ? err.message : String(err)}`);
+            // 未能创建子进程时，不会收到 exit 来释放本次重试的凭据。
+            if (this.opts === opts && !this.child && !this.userStopped)
+                this.stopWithError(err instanceof Error ? err.message : String(err));
         }
     }
-    /** 用户主动断开：通知子进程退出，超时强杀进程树。 */
-    async disconnect() {
-        this.userStopped = true;
-        const child = this.child;
-        if (!child)
-            return this.status();
-        this.send({ type: "shutdown" });
-        const exited = new Promise((resolve) => child.once("exit", () => resolve()));
-        const winner = await Promise.race([exited, sleep(5000)]);
-        if (winner !== undefined || child.exitCode !== null) {
-            // 已正常退出
-        }
-        else if (this.child === child) {
-            await killTree(child.pid);
-        }
+    forgetPassword() {
+        if (this.opts)
+            delete this.opts.password;
+    }
+    stopWithError(reason) {
+        this.lastError = this.redactSecret(reason);
+        this.log(this.lastError);
+        void this.disconnect(this.lastError);
+    }
+    finishSession(reason) {
         this.child = null;
+        this.userStopped = true;
+        this.forgetPassword();
+        this.failConnect(new Error(reason));
+        this.failPendingWaiters(reason);
+        this.inventory = [];
+        this.recentInstinct = [];
+        this.currentTask = null;
         this.state = "disconnected";
         this.notifyState();
+    }
+    /** 用户主动断开：通知子进程退出，超时强杀进程树。 */
+    async disconnect(reason = "连接已断开") {
+        const child = this.child;
+        let exited;
+        if (child?.pid && child.exitCode === null && child.signalCode === null) {
+            exited = new Promise((resolve) => {
+                const timer = setTimeout(() => {
+                    if (child.exitCode === null && child.signalCode === null)
+                        void killRuntime(child).then(resolve);
+                    else
+                        resolve();
+                }, 5000);
+                timer.unref?.();
+                child.once("exit", () => {
+                    clearTimeout(timer);
+                    resolve();
+                });
+            });
+            this.send({ type: "shutdown" });
+        }
+        this.finishSession(reason);
+        await exited;
         return this.status();
     }
     /** 让机器人在游戏内发言；不等待服务器确认，结果经 say_result 事件回流日志。 */
@@ -645,6 +678,13 @@ class BotBridge {
         if (!this.send({ type: "say", message })) {
             throw new Error("机器人子进程已不可写");
         }
+    }
+    /** 新运行时按 reqId 确认已交给游戏客户端。旧版仍兼容原发言协议。 */
+    async sendChatLine(message) {
+        if (this.chatReceipts)
+            await this.request({ type: "say", message });
+        else
+            this.say(message);
     }
     /** 走到指定玩家身边或坐标。 */
     moveTo(target) {
@@ -705,14 +745,10 @@ class BotBridge {
     }
     /** 插件停用时的兜底清理：不等子进程自己退出，直接杀树。 */
     async dispose() {
-        this.userStopped = true;
         const child = this.child;
-        this.child = null;
-        if (child && child.exitCode === null && child.pid) {
-            await killTree(child.pid);
-        }
-        this.state = "disconnected";
-        this.notifyState();
+        this.finishSession("插件已停用");
+        if (child?.pid && child.exitCode === null && child.signalCode === null)
+            await killRuntime(child);
     }
 }
 exports.BotBridge = BotBridge;

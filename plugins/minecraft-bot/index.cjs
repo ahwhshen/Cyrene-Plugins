@@ -209,10 +209,13 @@ const plugin = {
                     const lines = channel_1.wrapForGameChat(message).slice(0, 6);
                     if (lines.length === 0)
                         throw new Error("消息清洗后为空");
+                    const connectionNumber = bridge.connectionNumber;
                     for (let i = 0; i < lines.length; i++) {
                         if (i > 0)
                             await new Promise((r) => setTimeout(r, 350));
-                        bridge.say(lines[i]);
+                        if (bridge.connectionNumber !== connectionNumber)
+                            throw new Error("连接已更换，剩余消息已停止发送");
+                        await bridge.sendChatLine(lines[i]);
                     }
                     return `你已在游戏里说: ${lines.join(" / ")}`;
                 },

@@ -158,6 +158,7 @@ class MinecraftChannelAdapter {
         if (this.bridge.status().state !== "connected") {
             return { ok: false, error: "机器人未连接服务器" };
         }
+        const connectionNumber = this.bridge.connectionNumber;
         const text = message.parts
             .filter((p) => p.kind === "text" && typeof p.text === "string")
             .map((p) => String(p.text))
@@ -165,7 +166,7 @@ class MinecraftChannelAdapter {
         const lines = wrapForGameChat(text);
         if (lines.length === 0)
             return { ok: true };
-        const capped = lines.slice(0, MAX_SEND_LINES - 1);
+        const capped = lines.length > MAX_SEND_LINES ? lines.slice(0, MAX_SEND_LINES - 1) : lines;
         if (lines.length > capped.length)
             capped.push(`…（回复过长，余下 ${lines.length - capped.length} 行省略）`);
         try {
@@ -173,9 +174,9 @@ class MinecraftChannelAdapter {
                 if (i > 0)
                     await new Promise((r) => setTimeout(r, LINE_SEND_INTERVAL_MS));
                 // 中途掉线时如实报失败：否则宿主会把只发出去一半的回复记成 delivered。
-                if (this.bridge.status().state !== "connected")
+                if (this.bridge.status().state !== "connected" || this.bridge.connectionNumber !== connectionNumber)
                     return { ok: false, error: `机器人已断开，剩余 ${capped.length - i} 行未发出` };
-                this.bridge.say(capped[i]);
+                await this.bridge.sendChatLine(capped[i]);
             }
             return { ok: true };
         }

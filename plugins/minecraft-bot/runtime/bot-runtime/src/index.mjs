@@ -294,7 +294,7 @@ async function connect({ host, port, username, version, password, loginCommand }
 
   bot.once("login", () => {
     loggedIn = true;
-    send({ type: "connected", username: bot.username });
+    send({ type: "connected", username: bot.username, chatReceipts: true });
     startLoginRetry();
   });
   bot.on("spawn", () => {
@@ -329,12 +329,12 @@ async function connect({ host, port, username, version, password, loginCommand }
     stopTask("机器人在游戏中死亡");
     send({ type: "death" });
   });
-  bot.on("kicked", (reason) => send({ type: "kicked", reason: normalizeReason(reason) }));
+  bot.on("kicked", (reason) => send({ type: "kicked", reason: redact(normalizeReason(reason)) }));
   bot.on("error", (err) => {
     const message = err?.message ?? String(err);
     // 连接阶段的错误立即上报让宿主快速失败；登录后的错误只记日志
     if (!loggedIn) {
-      send({ type: "connect_error", error: message });
+      send({ type: "connect_error", error: redact(message) });
     } else {
       log(`mineflayer 错误: ${message}`);
     }
@@ -345,6 +345,7 @@ async function connect({ host, port, username, version, password, loginCommand }
     collecting = false;
     spawnedOk = false;
     stopLoginRetry();
+    loginSpec = null;
     modes.stop();
     if (invTimer) {
       clearInterval(invTimer);
@@ -1208,6 +1209,7 @@ function shutdown() {
     try { bot.quit(); } catch { /* 连接已断开时退出会抛错，忽略即可 */ }
     bot = null;
   }
+  loginSpec = null;
   // 留 300ms 让 stdout 缓冲落盘再退出
   setTimeout(() => process.exit(0), 300);
 }
@@ -1243,13 +1245,15 @@ lines.on("line", (line) => {
   }
   try {
     if (msg.type === "connect") {
-      connect(msg).catch((err) => send({ type: "connect_error", error: String(err?.message ?? err) }));
+      connect(msg).catch((err) => send({ type: "connect_error", error: redact(err?.message ?? err) }));
     } else if (msg.type === "say") {
-      if (!bot) {
-        send({ type: "say_result", ok: false, error: "机器人未连接" });
-      } else {
+      const reply = msg.reqId === undefined ? { type: "say_result" } : { type: "resp", reqId: msg.reqId };
+      try {
+        if (!bot) throw new Error("机器人未连接");
         bot.chat(String(msg.message ?? ""));
-        send({ type: "say_result", ok: true });
+        send({ ...reply, ok: true });
+      } catch (err) {
+        send({ ...reply, ok: false, error: redact(err?.message ?? err) });
       }
     } else if (msg.type === "move_to") {
       moveTo(msg);
