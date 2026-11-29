@@ -41,6 +41,7 @@ const node_child_process_1 = require("node:child_process");
 const node_fs_1 = require("node:fs");
 const path = __importStar(require("node:path"));
 const readline = __importStar(require("node:readline"));
+const { wrapForGameChat } = require("./channel");
 /** 连接成功后存活超过该毫秒数，重启计数清零。 */
 const STABLE_CONNECTION_MS = 60_000;
 /** 意外退出后等多久自动重连。 */
@@ -54,6 +55,7 @@ const QUERY_TIMEOUT_MS = 10_000;
 // 所有公开发言共用队列和最小间隔，避免多个调用叠加刷屏。
 const CHAT_INTERVAL_MS = 1200;
 const MAX_QUEUED_CHAT_LINES = 10;
+const MAX_TOOL_CHAT_LINES = 6;
 /** collect 长任务的等待上限。 */
 const COLLECT_TIMEOUT_MS = 10 * 60_000;
 /** 生活技能（送物/睡觉/合成）的等待上限。 */
@@ -686,7 +688,21 @@ class BotBridge {
     }
     /** 无需等待回执的播报也走相同队列，投递错误写入日志。 */
     say(message) {
-        void this.sendChatLine(message).catch(err => this.log(`发言失败: ${err.message}`));
+        void this.sendChatText(message).catch(err => this.log(`发言失败: ${err.message}`));
+    }
+    /** 工具发言与自主任务报告共用拆行上限，每行交给当前连接的队列。 */
+    async sendChatText(message) {
+        this.assertConnected();
+        const connectionNumber = this.connectionNumber;
+        const lines = wrapForGameChat(message, this.chatLineLimit).slice(0, MAX_TOOL_CHAT_LINES);
+        if (lines.length === 0)
+            throw new Error("消息清洗后为空");
+        for (const line of lines) {
+            if (this.connectionNumber !== connectionNumber)
+                throw new Error("连接已更换，剩余消息已停止发送");
+            await this.sendChatLine(line);
+        }
+        return lines;
     }
     async sendChatLine(message) {
         return this.enqueueChat(message);

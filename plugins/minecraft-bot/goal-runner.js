@@ -314,8 +314,8 @@ class GoalRunner {
                     const text = command.slice(name.length + 2).trim();
                     if (!text)
                         return "缺少要说的内容";
-                    await this.bridge.sendChatLine(text);
-                    return `已在游戏里说：「${text}」`;
+                    const lines = await this.bridge.sendChatText(text);
+                    return `已在游戏里说：「${lines.join(" / ")}」`;
                 }
                 case "stop":
                     this.bridge.stopTask();
@@ -453,11 +453,8 @@ class GoalRunner {
         this.abortController = null;
         this.activeRunId = null;
         this.log(`自主任务结束: ${this.state.lastSummary}`);
-        // 断开连接时 say 会抛错，静默忽略即可
-        try {
+        if (this.bridge.status().state === "connected")
             this.bridge.say(`任务报告：${summary}`);
-        }
-        catch { /* 未连接时不播报 */ }
     }
 }
 exports.GoalRunner = GoalRunner;
