@@ -24,7 +24,7 @@ Module._load = function (id, parent, isMain) {
                 if (!negotiating) bot.supportFeature = () => false;
                 setImmediate(() => {
                     bot.emit('connect');
-                    bot.supportFeature = () => false;
+                    bot.supportFeature = feature => feature === 'lessCharsInChat' && opts.version === 'fixture-legacy';
                     bot.emit('login');
                     if (negotiating) process.send({ negotiated: true });
                 });

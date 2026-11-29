@@ -206,7 +206,7 @@ const plugin = {
                     const message = String(args.message ?? "").trim();
                     if (!message)
                         throw new Error("消息内容不能为空");
-                    const lines = channel_1.wrapForGameChat(message).slice(0, 6);
+                    const lines = channel_1.wrapForGameChat(message, bridge.chatLineLimit).slice(0, 6);
                     if (lines.length === 0)
                         throw new Error("消息清洗后为空");
                     const connectionNumber = bridge.connectionNumber;

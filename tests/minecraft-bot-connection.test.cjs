@@ -123,3 +123,23 @@ test('the exact ten-line limit preserves the final line', async t => {
     assert.deepEqual(await delivered, {ok:true});
     assert.deepEqual(sent, lines);
 });
+
+for (const [text, expected] of [
+    ['only', {ok:true}],
+    ['first\nsecond', {ok:false, error:'机器人已断开，剩余 1 行未发出'}],
+]) {
+    test('an acknowledged ' + (text.includes('\n') ? 'first line' : 'single line') + ' survives end in the same event turn', async () => {
+        const bridge = new BotBridge(() => {});
+        bridge.handleBotMessage({type:'connected',username:'fixture',chatReceipts:true});
+        const sent = [];
+        bridge.send = msg => { sent.push(msg); return true; };
+        const channel = new MinecraftChannelAdapter(bridge);
+        const result = channel.send({parts:[{kind:'text',text}]});
+        assert.equal(sent.length,1);
+        // Consecutive JSON lines from one chunk are handled before promise continuations run.
+        bridge.handleBotMessage({type:'resp',reqId:sent[0].reqId,ok:true});
+        bridge.handleBotMessage({type:'end',reason:'fixture end'});
+        assert.deepEqual(await result, expected);
+        assert.equal(sent.length,1);
+    });
+}

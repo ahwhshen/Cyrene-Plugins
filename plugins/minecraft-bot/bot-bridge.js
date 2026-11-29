@@ -81,6 +81,7 @@ class BotBridge {
     connectedAt = 0;
     restartCount = 0;
     chatReceipts = false;
+    chatLineLimit = 100;
     chatQueue = [];
     activeChat = null;
     chatTimer = null;
@@ -378,6 +379,7 @@ class BotBridge {
                 break;
             case "connected":
                 this.chatReceipts = msg.chatReceipts === true;
+                this.chatLineLimit = msg.chatLineLimit === 256 ? 256 : 100;
                 this.connectionNumber++;
                 this.state = "connected";
                 this.connectedAt = Date.now();
@@ -607,7 +609,7 @@ class BotBridge {
     failPendingWaiters(reason) {
         clearTimeout(this.chatTimer);
         this.chatTimer = null;
-        this.activeChat?.reject(new Error(reason));
+        // 在途发言由下方 pendingResps 收尾，已经收到回执的结果继续生效。
         this.activeChat = null;
         for (const item of this.chatQueue.splice(0))
             item.reject(new Error(reason));
@@ -684,13 +686,15 @@ class BotBridge {
     }
     /** 无需等待回执的播报也走相同队列，投递错误写入日志。 */
     say(message) {
-        void this.enqueueChat(message).catch(err => this.log(`发言失败: ${err.message}`));
+        void this.sendChatLine(message).catch(err => this.log(`发言失败: ${err.message}`));
     }
     async sendChatLine(message) {
         return this.enqueueChat(message);
     }
     enqueueChat(message) {
         this.assertConnected();
+        if (typeof message !== "string" || /[\r\n]/.test(message) || message.length > this.chatLineLimit)
+            throw new Error(`每条聊天须为单行，且不能超过 ${this.chatLineLimit} 个 UTF-16 代码单元`);
         if (this.chatQueue.length >= MAX_QUEUED_CHAT_LINES)
             throw new Error("聊天发送队列已满");
         return new Promise((resolve, reject) => {

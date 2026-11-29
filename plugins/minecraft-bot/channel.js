@@ -1,7 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.MinecraftChannelAdapter = void 0;
-/** 原版聊天单条长度上限（超长会被服务器拒绝）。 */
+/** 现代协议聊天单条长度上限。旧协议由运行时报告较小的上限。 */
 const GAME_CHAT_LINE_LIMIT = 256;
 /** 单次回复最多发出多少行（含省略提示），超出即截断，避免把聊天栏刷屏。 */
 const MAX_SEND_LINES = 10;
@@ -60,14 +60,14 @@ function toGamePlainText(text) {
         .replace(/^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$/gm, "");
 }
 /**
- * 按 256 上限折行：优先在句读或空格处断开，实在没有断点才硬切，
+ * 按当前协议上限折行：优先在句读或空格处断开，实在没有断点才硬切，
  * 避免旧实现那样把一句话从中间劈成两半。
  */
 function wrapForGameChat(text, limit = GAME_CHAT_LINE_LIMIT) {
     if (!Number.isInteger(limit) || limit < 1)
         throw new RangeError("聊天行长度必须为正整数");
     const out = [];
-    for (const raw of toGamePlainText(text).split("\n")) {
+    for (const raw of toGamePlainText(text).split(/\r\n?|\n/)) {
         let line = raw.trim();
         while (line) {
             // 游戏把行首斜杠当命令；每次折行都为可见前缀留位，保留原文里的斜杠。
@@ -88,6 +88,9 @@ function wrapForGameChat(text, limit = GAME_CHAT_LINE_LIMIT) {
             }
             if (cut < Math.max(1, Math.floor(width / 4)))
                 cut = width; // 没有合适断点，只能硬切
+            // 长度以 UTF-16 计，硬切遇到代理对时把整个码点留给下一行。
+            if (line.codePointAt(cut - 1) > 0xffff) cut--;
+            if (cut === 0) throw new RangeError("当前行长度不足以容纳一个字符");
             out.push(prefix + line.slice(0, cut).trimEnd());
             line = line.slice(cut).trimStart();
         }
@@ -165,7 +168,7 @@ class MinecraftChannelAdapter {
             .filter((p) => p.kind === "text" && typeof p.text === "string")
             .map((p) => String(p.text))
             .join("\n");
-        const lines = wrapForGameChat(text);
+        const lines = wrapForGameChat(text, this.bridge.chatLineLimit);
         if (lines.length === 0)
             return { ok: true };
         const capped = lines.length > MAX_SEND_LINES ? lines.slice(0, MAX_SEND_LINES - 1) : lines;

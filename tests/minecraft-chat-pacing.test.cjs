@@ -70,11 +70,12 @@ test('a remote end cancels both the active receipt and queued text without unloc
     t.mock.timers.enable({apis:['setTimeout']});
     const bridge = new BotBridge(() => {});
     const sent = [];
-    let oldReceipt;
+    let oldRequestId;
     bridge.handleBotMessage({type:'connected',username:'old',chatReceipts:true});
-    bridge.request = ({message}) => {
+    bridge.send = ({message,reqId}) => {
         sent.push(message);
-        return new Promise(resolve => { oldReceipt = resolve; });
+        oldRequestId = reqId;
+        return true;
     };
     const active = bridge.sendChatLine('active');
     const queued = bridge.sendChatLine('waiting');
@@ -87,7 +88,7 @@ test('a remote end cancels both the active receipt and queued text without unloc
     bridge.send = msg => {sent.push(msg.message);return true};
     await bridge.sendChatLine('new first');
     bridge.say('new report');
-    oldReceipt();
+    bridge.handleBotMessage({type:'resp',reqId:oldRequestId,ok:true});
     await turn();
     assert.deepEqual(sent,['active','new first']);
     t.mock.timers.tick(1200);

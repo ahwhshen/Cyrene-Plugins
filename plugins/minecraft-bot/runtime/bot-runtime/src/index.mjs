@@ -295,7 +295,9 @@ async function connect({ host, port, username, version, password, loginCommand }
 
   bot.once("login", () => {
     loggedIn = true;
-    send({ type: "connected", username: bot.username, chatReceipts: true });
+    // Mineflayer uses this negotiated feature to split each public chat string.
+    const chatLineLimit = bot.supportFeature?.("lessCharsInChat") === false ? 256 : 100;
+    send({ type: "connected", username: bot.username, chatReceipts: true, chatLineLimit });
     startLoginRetry();
   });
   bot.on("spawn", () => {
